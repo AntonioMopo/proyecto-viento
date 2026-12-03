@@ -155,8 +155,12 @@ if __name__ == "__main__":
     filas = leer_prevision()
     guardar(filas)
     print("Previsión guardada:", len(filas), "filas en", FICH_ACTUAL)
-    # Las mejores horas de las próximas 48 h para cada deporte
+    # Las 3 mejores horas de los próximos días para cada deporte
+    # (sin contar las de nota 0, que no dicen nada)
     for d in UMBRALES:
-        proximas = [f for f in filas if f["horizonte_h"] <= 48 and f.get("nota_" + d) is not None]
-        mejor = sorted(proximas, key=lambda f: f["nota_" + d], reverse=True)[:3]
-        print(d, "->", [(f["spot"], f["fecha_hora_utc"][5:], f["nota_" + d]) for f in mejor])
+        con_nota = [f for f in filas if f.get("nota_" + d)]
+        mejores = sorted(con_nota, key=lambda f: f["nota_" + d], reverse=True)[:3]
+        if mejores:
+            print(d, "->", [(f["spot"], f["fecha_hora_utc"][5:], f["nota_" + d]) for f in mejores])
+        else:
+            print(d, "-> ninguna hora con nota mayor que 0 en los próximos", DIAS, "días")
