@@ -5,3 +5,5 @@ __pycache__/
 ~$*
 docs/
 data/servidor_registros.json
+data/servidor_prevision.json
+data/servidor_prevision_historico.json

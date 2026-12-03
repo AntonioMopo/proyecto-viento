@@ -5,6 +5,11 @@
 #   GET  /spots              la lista de spots
 #   GET  /ahora              ranking de spots por deporte en la última hora con datos
 #   GET  /estadisticas       resumen por spot y deporte
+#   POST /prevision          el cliente envía la previsión actual (sustituye a la anterior)
+#   POST /prevision/historico el cliente envía lo previsto a 1, 3, 6, 12 y 24 h vista
+#   GET  /prevision          la previsión de los próximos días (?spot=...)
+#   GET  /prevision/mejores  las mejores horas de los próximos días (?deporte=...&n=...)
+#   GET  /comparacion        cuánto se equivoca la previsión frente a lo medido
 #   GET  /                   página web "¿Dónde navego ahora?"
 # Uso (desde la carpeta proyecto-viento):  python src/servidor.py
 # y abrir http://127.0.0.1:8080 en el navegador.
@@ -31,20 +36,41 @@ CAMPOS_OBLIGATORIOS = ["spot", "fecha_hora_utc"]
 registros = {}
 
 
+# La previsión: la última completa (una lista que se sustituye en cada POST)
+# y el histórico de lo previsto a varias horas vista, con clave
+# (spot, hora prevista, horizonte) para no duplicar
+FICHERO_PREVISION = "data/servidor_prevision.json"
+FICHERO_HISTORICO = "data/servidor_prevision_historico.json"
+prevision = []
+historico = {}
+
+
 def cargar():
     # Al arrancar, recupero lo que guardé la última vez (si existe)
+    global prevision
     if os.path.exists(FICHERO):
         with open(FICHERO, encoding="utf-8") as f:
             for r in json.load(f):
                 registros[(r["spot"], r["fecha_hora_utc"])] = r
+    if os.path.exists(FICHERO_PREVISION):
+        with open(FICHERO_PREVISION, encoding="utf-8") as f:
+            prevision = json.load(f)
+    if os.path.exists(FICHERO_HISTORICO):
+        with open(FICHERO_HISTORICO, encoding="utf-8") as f:
+            for r in json.load(f):
+                historico[(r["spot"], r["fecha_hora_utc"], r["horizonte_h"])] = r
+
+
+def guardar_json(fichero, datos):
+    # Guardo en un fichero JSON para no perder los datos al cerrar el servidor
+    # (en la L5 la lista solo estaba en memoria)
+    os.makedirs(os.path.dirname(fichero), exist_ok=True)
+    with open(fichero, "w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False)
 
 
 def guardar():
-    # Después de cada POST, guardo todo en el fichero JSON para no perderlo
-    # al cerrar el servidor (en la L5 la lista solo estaba en memoria)
-    os.makedirs(os.path.dirname(FICHERO), exist_ok=True)
-    with open(FICHERO, "w", encoding="utf-8") as f:
-        json.dump(list(registros.values()), f, ensure_ascii=False)
+    guardar_json(FICHERO, list(registros.values()))
 
 
 def ordenados():
@@ -162,7 +188,97 @@ def get_estadisticas():
     return jsonify(resumen)
 
 
-# ---------- 4. Página web "¿Dónde navego ahora?" ----------
+# ---------- 4. Previsión ----------
+
+def leer_lista_json():
+    # El cuerpo del POST como lista de registros (o None si no es JSON válido)
+    datos = request.get_json(silent=True)
+    if isinstance(datos, dict):
+        datos = [datos]
+    return datos
+
+
+@app.route("/prevision", methods=["POST"])
+def post_prevision():
+    global prevision
+    datos = leer_lista_json()
+    if datos is None:
+        return jsonify({"error": "El cuerpo de la petición tiene que ser JSON"}), 400
+    # Solo interesa la última previsión: sustituye a la anterior entera
+    prevision = [r for r in datos if isinstance(r, dict)
+                 and all(c in r for c in CAMPOS_OBLIGATORIOS)]
+    guardar_json(FICHERO_PREVISION, prevision)
+    return jsonify({"filas": len(prevision)}), 201
+
+
+@app.route("/prevision/historico", methods=["POST"])
+def post_historico():
+    datos = leer_lista_json()
+    if datos is None:
+        return jsonify({"error": "El cuerpo de la petición tiene que ser JSON"}), 400
+    nuevos = 0
+    for r in datos:
+        if not isinstance(r, dict) or any(c not in r for c in CAMPOS_OBLIGATORIOS + ["horizonte_h"]):
+            continue
+        clave = (r["spot"], r["fecha_hora_utc"], r["horizonte_h"])
+        if clave not in historico:
+            nuevos += 1
+        historico[clave] = r
+    guardar_json(FICHERO_HISTORICO, list(historico.values()))
+    return jsonify({"nuevos": nuevos, "total": len(historico)}), 201
+
+
+@app.route("/prevision", methods=["GET"])
+def get_prevision():
+    spot = request.args.get("spot")
+    lista = sorted(prevision, key=lambda r: (r["fecha_hora_utc"], r["spot"]))
+    if spot:
+        if spot not in {r["spot"] for r in lista}:
+            return jsonify({"error": "No conozco el spot " + spot}), 404
+        lista = [r for r in lista if r["spot"] == spot]
+    return jsonify(lista)
+
+
+@app.route("/prevision/mejores", methods=["GET"])
+def get_mejores():
+    # Las n mejores horas de los próximos días para un deporte
+    deporte = request.args.get("deporte", "wing")
+    if deporte not in DEPORTES:
+        return jsonify({"error": "El deporte tiene que ser wing, kite o windsurf"}), 400
+    n = int(request.args.get("n", 10))
+    con_nota = [r for r in prevision if r.get("nota_" + deporte)]
+    con_nota.sort(key=lambda r: r["nota_" + deporte], reverse=True)
+    return jsonify([{"spot": r["spot"], "fecha_hora_utc": r["fecha_hora_utc"],
+                     "nota": r["nota_" + deporte],
+                     "viento_medio_kn": r.get("viento_medio_kn"), "racha_kn": r.get("racha_kn"),
+                     "direccion": r.get("direccion_sector"), "ola_altura_m": r.get("ola_altura_m")}
+                    for r in con_nota[:n]])
+
+
+@app.route("/comparacion", methods=["GET"])
+def get_comparacion():
+    # Previsión frente a lo medido: para cada horizonte (horas vista), junto
+    # lo que se preveía para un spot y una hora con lo que midió Meteoclimatic
+    # en ese spot a esa hora, y calculo:
+    #   error medio = media de |previsto - medido|  (cuántos nudos se equivoca)
+    #   sesgo       = media de (previsto - medido)  (>0 se pasa, <0 se queda corta)
+    resultado = {}
+    for (spot, hora, horizonte), r in historico.items():
+        medido = registros.get((spot, hora))
+        if medido is None or medido.get("viento_medio_kn") is None or r.get("viento_medio_kn") is None:
+            continue
+        diferencia = r["viento_medio_kn"] - medido["viento_medio_kn"]
+        resultado.setdefault(horizonte, []).append(diferencia)
+    resumen = []
+    for horizonte in sorted(resultado, key=int):
+        dif = resultado[horizonte]
+        resumen.append({"horizonte_h": int(horizonte), "parejas": len(dif),
+                        "error_medio_kn": round(sum(abs(x) for x in dif) / len(dif), 1),
+                        "sesgo_kn": round(sum(dif) / len(dif), 1)})
+    return jsonify(resumen)
+
+
+# ---------- 5. Página web "¿Dónde navego ahora?" ----------
 
 @app.route("/", methods=["GET"])
 def pagina():
@@ -186,9 +302,10 @@ def pagina():
     return html
 
 
-# ---------- 5. Arranque ----------
+# ---------- 6. Arranque ----------
 
 if __name__ == "__main__":
     cargar()
-    print("Registros cargados:", len(registros))
+    print("Registros cargados:", len(registros), "| previsión:", len(prevision),
+          "| histórico de previsiones:", len(historico))
     app.run(port=8080)
