@@ -1,0 +1,42 @@
+# Captura automática en la nube con GitHub Actions.
+# Cada hora GitHub arranca un ordenador, descarga el repositorio, hace una
+# captura (viento, olas y AEMET) y sube los CSV actualizados al repositorio.
+
+name: Captura horaria
+
+on:
+  schedule:
+    - cron: "7 * * * *"      # cada hora, en el minuto 7 (hora UTC)
+  workflow_dispatch:          # botón para lanzarla a mano desde GitHub
+
+permissions:
+  contents: write             # para poder hacer commit de los datos
+
+jobs:
+  captura:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar las librerías
+        run: pip install -r requirements.txt
+
+      - name: Hacer una captura
+        run: python src/captura_una_vez.py
+        env:
+          AEMET_API_KEY: ${{ secrets.AEMET_API_KEY }}   # la API key, guardada como secreto
+
+      - name: Subir los datos al repositorio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git commit -m "Captura automática $(date -u +'%Y-%m-%d %H:%M') UTC" || echo "Sin datos nuevos"
+          git pull --rebase
+          git push

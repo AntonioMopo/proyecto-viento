@@ -13,7 +13,10 @@ import aemet_observaciones
 
 ESPERA_SEGUNDOS = 3600   # 1 hora: una petición por hora, como dije en la propuesta
 
-while True:
+
+def capturar():
+    # Una captura de las tres fuentes. Cada fuente va en su propio try/except
+    # para que, si una falla, las otras se guarden igual.
     ahora = datetime.now().strftime("%d/%m %H:%M")
     try:
         html = descargar_pagina(URL)
@@ -34,7 +37,7 @@ while True:
     except Exception as e:
         print(ahora, "-> error con las olas:", e)
 
-    # AEMET: trae las últimas 24 h de cada estación; los repetidos se quitan en la limpieza
+    # AEMET: trae las últimas horas de cada estación; los repetidos se quitan en la limpieza
     try:
         obs = aemet_observaciones.leer_aemet()
         aemet_observaciones.guardar_csv(obs)
@@ -42,4 +45,11 @@ while True:
     except Exception as e:
         print(ahora, "-> error con AEMET:", e)
 
-    time.sleep(ESPERA_SEGUNDOS)
+
+# Bucle: una captura cada hora (para dejarlo corriendo en mi ordenador).
+# En GitHub Actions no se usa el bucle: se llama a capturar() una vez por hora
+# desde captura_una_vez.py.
+if __name__ == "__main__":
+    while True:
+        capturar()
+        time.sleep(ESPERA_SEGUNDOS)
