@@ -25,7 +25,7 @@ from limpieza import (UMBRALES, PESO_RACHA, FICH_NOTAS, leer_csv, leer_notas,
 
 URL_VIENTO = "https://api.open-meteo.com/v1/forecast"
 URL_OLAS = "https://marine-api.open-meteo.com/v1/marine"
-DIAS = 7                              # 7 días: la parte fiable (máximo de la API: 16)
+DIAS = 8                              # 8 días: lo máximo que da la API de olas
 HORIZONTES = [1, 3, 6, 12, 24]        # horas vista que guardo en el histórico
 
 FICH_ACTUAL = "data/prevision_actual.csv"

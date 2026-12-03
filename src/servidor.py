@@ -17,10 +17,13 @@
 import json
 import os
 from collections import Counter
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
+app.json.ensure_ascii = False      # que "El Perelló" salga con su tilde en el JSON
 
 
 # ---------- 1. Datos del servidor ----------
@@ -278,27 +281,106 @@ def get_comparacion():
     return jsonify(resumen)
 
 
-# ---------- 5. Página web "¿Dónde navego ahora?" ----------
+# ---------- 5. Página web ----------
+# Una sola página con dos partes:
+#   "Ahora": los spots ordenados por nota en la última hora medida
+#   "Previsión": una tabla por spot con una columna por hora (8 días) que se
+#                desplaza hacia la derecha
+# Las horas se enseñan en hora de Valencia; por dentro todo está en UTC.
+
+VALENCIA = ZoneInfo("Europe/Madrid")
+DIAS_SEMANA = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+ESTILO = """<style>
+body{font-family:sans-serif;margin:2em}
+table{border-collapse:collapse;margin-bottom:1.5em}
+td,th{border:1px solid #ccc;padding:4px 8px;text-align:center;white-space:nowrap}
+.desplazable{overflow-x:auto;max-width:100%;margin-bottom:2em}
+.desplazable th:first-child,.desplazable td:first-child{position:sticky;left:0;background:#f4f4f4;text-align:left}
+.dia{text-align:left;background:#eef}
+</style>"""
+
+
+def hora_local(fecha_utc):
+    # "2026-12-06 12:00" (UTC) -> objeto fecha en hora de Valencia
+    utc = datetime.strptime(fecha_utc, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    return utc.astimezone(VALENCIA)
+
+
+def texto(valor):
+    return "-" if valor is None else str(valor)
+
+
+def color_nota(nota):
+    # Fondo de la celda según la nota: blanco con 0, verde intenso con 10
+    if nota is None:
+        return ""
+    claridad = 100 - int(nota) * 5          # de 100 % (blanco) a 50 % (verde)
+    return " style='background:hsl(120,60%," + str(claridad) + "%)'"
+
+
+def html_ahora():
+    ultima, ranking = ranking_ahora()
+    if ultima is None:
+        return "<p>Todavía no hay datos medidos.</p>"
+    h = hora_local(ultima)
+    html = "<h2>Ahora</h2><p>Medido a las " + h.strftime("%H:%M") + " del " + h.strftime("%d/%m")
+    html += " (hora de Valencia). Viento en nudos, nota del 0 al 10.</p>"
+    for d in DEPORTES:
+        html += "<h3>" + d.capitalize() + "</h3><table><tr><th>Spot</th><th>Nota</th><th>Base</th>"
+        html += "<th>Racha</th><th>Efectivo</th><th>Dirección</th><th>Ola (m)</th></tr>"
+        for f in ranking[d]:
+            html += "<tr><td>" + f["spot"] + "</td><td" + color_nota(f["nota"]) + ">" + texto(f["nota"]) + "</td>"
+            for c in [f["viento_medio_kn"], f["racha_estimada_kn"], f["viento_efectivo_kn"],
+                      f["direccion"], f["ola_altura_m"]]:
+                html += "<td>" + texto(c) + "</td>"
+            html += "</tr>"
+        html += "</table>"
+    return html
+
+
+def html_prevision():
+    if not prevision:
+        return "<p>Todavía no hay previsión.</p>"
+    emitida = hora_local(prevision[0]["emitida_utc"])
+    html = "<h2>Previsión 8 días</h2><p>Open-Meteo, emitida a las " + emitida.strftime("%H:%M")
+    html += " del " + emitida.strftime("%d/%m") + ". Desplaza cada tabla hacia la derecha para ver más horas.</p>"
+    filas_tabla = [("Base (kn)", "viento_medio_kn"), ("Racha (kn)", "racha_kn"),
+                   ("Efectivo (kn)", "viento_efectivo_kn"), ("Dirección", "direccion_sector"),
+                   ("Ola (m)", "ola_altura_m"), ("Nota wing", "nota_wing"),
+                   ("Nota kite", "nota_kite"), ("Nota windsurf", "nota_windsurf")]
+
+    for spot in sorted({r["spot"] for r in prevision}):
+        horas = sorted((r for r in prevision if r["spot"] == spot), key=lambda r: r["fecha_hora_utc"])
+        locales = [hora_local(r["fecha_hora_utc"]) for r in horas]
+        html += "<h3>" + spot + "</h3><div class='desplazable'><table>"
+        # Fila del día (una celda que ocupa todas las horas de ese día) y fila de la hora
+        html += "<tr><th>Día</th>"
+        i = 0
+        while i < len(locales):
+            dia = locales[i].date()
+            n = sum(1 for h in locales[i:] if h.date() == dia)
+            html += "<th class='dia' colspan='" + str(n) + "'>" + DIAS_SEMANA[locales[i].weekday()] + " " + locales[i].strftime("%d/%m") + "</th>"
+            i += n
+        html += "</tr><tr><th>Hora</th>" + "".join("<th>" + h.strftime("%H") + "</th>" for h in locales) + "</tr>"
+        # Una fila por dato; las notas, coloreadas
+        for nombre, campo in filas_tabla:
+            html += "<tr><td>" + nombre + "</td>"
+            for r in horas:
+                valor = r.get(campo)
+                estilo = color_nota(valor) if campo.startswith("nota_") else ""
+                html += "<td" + estilo + ">" + texto(valor) + "</td>"
+            html += "</tr>"
+        html += "</table></div>"
+    return html
+
 
 @app.route("/", methods=["GET"])
 def pagina():
-    ultima, ranking = ranking_ahora()
-    if ultima is None:
-        return "<h1>¿Dónde navego ahora?</h1><p>Todavía no hay datos.</p>"
-
-    html = "<html><head><meta charset='utf-8'><title>¿Dónde navego ahora?</title>"
-    html += "<style>body{font-family:sans-serif;margin:2em}table{border-collapse:collapse;margin-bottom:2em}"
-    html += "td,th{border:1px solid #ccc;padding:4px 10px;text-align:center}</style></head><body>"
-    html += "<h1>¿Dónde navego ahora?</h1><p>Datos de las " + ultima + " UTC. Viento en nudos, nota del 0 al 10.</p>"
-    for d in DEPORTES:
-        html += "<h2>" + d.capitalize() + "</h2><table><tr><th>Spot</th><th>Nota</th><th>Base</th>"
-        html += "<th>Racha</th><th>Efectivo</th><th>Dirección</th><th>Ola (m)</th></tr>"
-        for f in ranking[d]:
-            celdas = [f["spot"], f["nota"], f["viento_medio_kn"], f["racha_estimada_kn"],
-                      f["viento_efectivo_kn"], f["direccion"], f["ola_altura_m"]]
-            html += "<tr>" + "".join("<td>" + ("-" if c is None else str(c)) + "</td>" for c in celdas) + "</tr>"
-        html += "</table>"
-    html += "</body></html>"
+    html = "<html><head><meta charset='utf-8'><title>¿Dónde navego?</title>" + ESTILO + "</head><body>"
+    html += "<h1>¿Dónde navego?</h1>"
+    html += html_ahora() + html_prevision()
+    html += "<p>Datos: Meteoclimatic, AEMET y Open-Meteo.</p></body></html>"
     return html
 
 
