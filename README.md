@@ -8,28 +8,38 @@ Autor: Antonio Martínez Ripoll
 
 ## Qué hace
 
-Cada hora recoge datos de tres fuentes y los guarda en CSV:
+Cada hora recoge viento y olas de 7 spots (Pinedo, El Saler, El Perelló,
+Cullera, El Puig, Sagunto y Les Marines), los limpia y les pone una nota del 0
+al 10 para wing, kite y windsurf según la fuerza (base, racha y viento
+efectivo, en nudos) y la dirección. Un cliente manda los datos a un servidor
+Flask, que los ofrece por una API REST y una página web.
 
 | Fuente | Qué da | Cómo se obtiene | Script |
 |---|---|---|---|
-| [Meteoclimatic](https://www.meteoclimatic.net) | Viento medido en estaciones cercanas a la playa (actual y máximo del día) | Web scraping (requests + BeautifulSoup) | `src/scraper_meteoclimatic.py` |
-| [Open-Meteo Marine](https://open-meteo.com) | Previsión de olas (altura, periodo y dirección) | API REST, sin key | `src/olas_openmeteo.py` |
-| [AEMET OpenData](https://opendata.aemet.es) | Viento medido en estaciones oficiales (medio, racha y dirección) | API REST con API key | `src/aemet_observaciones.py` |
-
-Spots: Pinedo, El Saler, El Perelló, Cullera, El Puig, Sagunto y Les Marines (Dénia).
+| [Meteoclimatic](https://www.meteoclimatic.net) | Viento medido en estaciones cercanas a la playa | Web scraping (requests + BeautifulSoup) | `src/scraper_meteoclimatic.py` |
+| [AEMET OpenData](https://opendata.aemet.es) | Viento oficial (medio, racha y dirección) | API REST con API key | `src/aemet_observaciones.py` |
+| [Open-Meteo Marine](https://open-meteo.com) | Olas (altura, periodo y dirección) | API REST, sin key | `src/olas_openmeteo.py` |
+| [Open-Meteo Forecast](https://open-meteo.com) | Previsión de viento y olas a 8 días | API REST, sin key | `src/prevision_openmeteo.py` |
 
 ## Estructura
 
 ```
 proyecto-viento/
+├── .github/workflows/captura.yml  # captura automática cada hora con GitHub Actions
 ├── src/
 │   ├── scraper_meteoclimatic.py   # scraping del listado de estaciones de la Comunitat
-│   ├── olas_openmeteo.py          # previsión de olas por spot
+│   ├── olas_openmeteo.py          # olas de los 7 spots
 │   ├── aemet_observaciones.py     # observaciones horarias de AEMET
-│   ├── captura_horaria.py         # ejecuta las tres fuentes cada hora
+│   ├── prevision_openmeteo.py     # previsión de 8 días con las mismas notas
+│   ├── captura_horaria.py         # las cuatro fuentes, cada hora (en local)
+│   ├── captura_una_vez.py         # una sola captura (la usa GitHub Actions)
+│   ├── limpieza.py                # une las fuentes y calcula las notas
+│   ├── servidor.py                # servidor Flask: API REST y página web
+│   ├── cliente.py                 # envía los datos al servidor (POST en JSON)
+│   ├── graficas.py                # gráficas de viento por spot (GET al servidor)
 │   ├── prueba_aemet.py            # prueba inicial de la API de AEMET (inventario)
 │   └── explorar_aemet.py          # exploración para elegir estaciones de AEMET
-├── data/                          # CSV generados
+├── data/                          # CSV de cada fuente, datos limpios y mis notas de dirección
 ├── requirements.txt
 └── README.md
 ```
@@ -49,19 +59,40 @@ en un fichero `.env` en la carpeta del proyecto (no se sube al repositorio):
 AEMET_API_KEY=tu_api_key
 ```
 
+Sin la key, todo lo demás funciona con los datos que ya hay en `data/`.
+
 ## Uso
 
-Todos los scripts se ejecutan desde la carpeta `proyecto-viento`:
+Todos los scripts se ejecutan desde la carpeta `proyecto-viento`.
+
+**1. Captura.** En la nube la hace GitHub Actions cada hora (la key está
+guardada como secreto del repositorio) y sube los CSV con un commit. En local:
 
 ```bash
-python src/scraper_meteoclimatic.py     # una captura de viento
-python src/olas_openmeteo.py            # una captura de olas
-python src/aemet_observaciones.py       # observaciones de AEMET
-python src/captura_horaria.py           # las tres, cada hora (Ctrl + C para parar)
+python src/captura_horaria.py           # las cuatro fuentes, cada hora (Ctrl + C para parar)
 ```
 
-En macOS, para que el ordenador no se duerma durante la captura:
-`caffeinate -i python src/captura_horaria.py`
+**2. Limpieza, servidor y cliente:**
+
+```bash
+python src/limpieza.py                  # crea data/datos_limpios.csv con las notas
+python src/servidor.py                  # en otra terminal: http://127.0.0.1:8080
+python src/cliente.py                   # envía datos y previsión al servidor
+python src/graficas.py                  # gráficas en graficas/ (últimos 3 días)
+```
+
+**3. Consultar.** Página web en http://127.0.0.1:8080 y API REST:
+
+| Ruta | Qué devuelve |
+|---|---|
+| `GET /spots` | Lista de spots |
+| `GET /registros?spot=&desde=&hasta=` | Histórico medido |
+| `GET /ahora` | Ranking de spots por deporte en la última hora |
+| `GET /estadisticas` | Resumen por spot y deporte |
+| `GET /prevision?spot=` | Previsión de 8 días |
+| `GET /prevision/mejores?deporte=wing&n=5` | Mejores horas de los próximos días |
+| `GET /comparacion` | Error de la previsión frente a lo medido |
+| `POST /registros`, `POST /prevision`, `POST /prevision/historico` | Reciben datos en JSON (los usa el cliente) |
 
 ## Uso responsable de las fuentes
 
@@ -75,4 +106,10 @@ En macOS, para que el ordenador no se duerma durante la captura:
 ## Entregas
 
 - Proyecto III: adquisición de datos (scraping y APIs) y limpieza.
-- Proyecto IV: modelo cliente/servidor (Flask) y visualización.
+- Proyecto IV: captura en la nube, previsión, modelo cliente/servidor (Flask), página web y gráficas.
+
+## Uso de IA
+
+Parte del código y de la documentación se ha escrito con Claude Opus 5.5
+(Anthropic) y GitHub Copilot. El detalle de qué ha hecho la IA está en el
+portafolio de cada entrega.
