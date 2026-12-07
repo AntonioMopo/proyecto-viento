@@ -11,16 +11,23 @@
 #   GET  /prevision/mejores  las mejores horas de los próximos días (?deporte=...&n=...)
 #   GET  /comparacion        cuánto se equivoca la previsión frente a lo medido
 #   GET  /                   página web "¿Dónde navego ahora?"
+# Además escucha en un socket TCP (puerto 5050) por el que el cliente envía los
+# datos con el protocolo de src/protocolo.py. Lo que llega por el socket se
+# guarda igual que lo que llega por POST, y la API y la web lo muestran.
 # Uso (desde la carpeta proyecto-viento):  python src/servidor.py
 # y abrir http://127.0.0.1:8080 en el navegador.
 
 import json
 import os
+import socket
+import threading
 from collections import Counter
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
+
+from protocolo import enviar_mensaje, recibir_mensaje
 
 app = Flask(__name__)
 app.json.ensure_ascii = False      # que "El Perelló" salga con su tilde en el JSON
@@ -92,7 +99,11 @@ def post_registros():
     # Acepto un registro suelto o una lista de registros
     if isinstance(datos, dict):
         datos = [datos]
+    return jsonify(guardar_registros(datos)), 201      # 201 Created
 
+
+def guardar_registros(datos):
+    # Guarda una lista de registros medidos. La usan el POST y el socket.
     nuevos, actualizados, rechazados = 0, 0, 0
     for r in datos:
         if not isinstance(r, dict) or any(c not in r for c in CAMPOS_OBLIGATORIOS):
@@ -104,11 +115,9 @@ def post_registros():
         else:
             nuevos += 1
         registros[clave] = r
-
     guardar()
-    respuesta = {"nuevos": nuevos, "actualizados": actualizados,
-                 "rechazados": rechazados, "total": len(registros)}
-    return jsonify(respuesta), 201          # 201 Created
+    return {"nuevos": nuevos, "actualizados": actualizados,
+            "rechazados": rechazados, "total": len(registros)}
 
 
 # ---------- 3. Consultar datos (GET) ----------
@@ -203,15 +212,19 @@ def leer_lista_json():
 
 @app.route("/prevision", methods=["POST"])
 def post_prevision():
-    global prevision
     datos = leer_lista_json()
     if datos is None:
         return jsonify({"error": "El cuerpo de la petición tiene que ser JSON"}), 400
+    return jsonify(guardar_prevision(datos)), 201
+
+
+def guardar_prevision(datos):
     # Solo interesa la última previsión: sustituye a la anterior entera
+    global prevision
     prevision = [r for r in datos if isinstance(r, dict)
                  and all(c in r for c in CAMPOS_OBLIGATORIOS)]
     guardar_json(FICHERO_PREVISION, prevision)
-    return jsonify({"filas": len(prevision)}), 201
+    return {"filas": len(prevision)}
 
 
 @app.route("/prevision/historico", methods=["POST"])
@@ -219,6 +232,10 @@ def post_historico():
     datos = leer_lista_json()
     if datos is None:
         return jsonify({"error": "El cuerpo de la petición tiene que ser JSON"}), 400
+    return jsonify(guardar_historico(datos)), 201
+
+
+def guardar_historico(datos):
     nuevos = 0
     for r in datos:
         if not isinstance(r, dict) or any(c not in r for c in CAMPOS_OBLIGATORIOS + ["horizonte_h"]):
@@ -228,13 +245,20 @@ def post_historico():
             nuevos += 1
         historico[clave] = r
     guardar_json(FICHERO_HISTORICO, list(historico.values()))
-    return jsonify({"nuevos": nuevos, "total": len(historico)}), 201
+    return {"nuevos": nuevos, "total": len(historico)}
+
+
+def prevision_futura():
+    # La previsión se guarda tal como llegó en la última captura, que puede ser de
+    # hace unas horas: solo se enseñan las horas desde la hora actual (en UTC).
+    ahora = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:00")
+    return [r for r in prevision if r["fecha_hora_utc"] >= ahora]
 
 
 @app.route("/prevision", methods=["GET"])
 def get_prevision():
     spot = request.args.get("spot")
-    lista = sorted(prevision, key=lambda r: (r["fecha_hora_utc"], r["spot"]))
+    lista = sorted(prevision_futura(), key=lambda r: (r["fecha_hora_utc"], r["spot"]))
     if spot:
         if spot not in {r["spot"] for r in lista}:
             return jsonify({"error": "No conozco el spot " + spot}), 404
@@ -249,7 +273,7 @@ def get_mejores():
     if deporte not in DEPORTES:
         return jsonify({"error": "El deporte tiene que ser wing, kite o windsurf"}), 400
     n = int(request.args.get("n", 10))
-    con_nota = [r for r in prevision if r.get("nota_" + deporte)]
+    con_nota = [r for r in prevision_futura() if r.get("nota_" + deporte)]
     con_nota.sort(key=lambda r: r["nota_" + deporte], reverse=True)
     return jsonify([{"spot": r["spot"], "fecha_hora_utc": r["fecha_hora_utc"],
                      "nota": r["nota_" + deporte],
@@ -350,8 +374,9 @@ def html_prevision():
                    ("Ola (m)", "ola_altura_m"), ("Nota wing", "nota_wing"),
                    ("Nota kite", "nota_kite"), ("Nota windsurf", "nota_windsurf")]
 
-    for spot in sorted({r["spot"] for r in prevision}):
-        horas = sorted((r for r in prevision if r["spot"] == spot), key=lambda r: r["fecha_hora_utc"])
+    futura = prevision_futura()
+    for spot in sorted({r["spot"] for r in futura}):
+        horas = sorted((r for r in futura if r["spot"] == spot), key=lambda r: r["fecha_hora_utc"])
         locales = [hora_local(r["fecha_hora_utc"]) for r in horas]
         html += "<h3>" + spot + "</h3><div class='desplazable'><table>"
         # Fila del día (una celda que ocupa todas las horas de ese día) y fila de la hora
@@ -384,10 +409,56 @@ def pagina():
     return html
 
 
-# ---------- 6. Arranque ----------
+# ---------- 6. Recibir datos por socket TCP ----------
+
+PUERTO_SOCKET = 5050
+
+# Qué hacer con cada tipo de mensaje que llega por el socket: las mismas
+# funciones que usan los POST, así se guarda todo igual venga por donde venga
+TIPOS_MENSAJE = {"registros": guardar_registros,
+                 "prevision": guardar_prevision,
+                 "historico": guardar_historico}
+
+
+def atender(conn_socket, direccion):
+    # Un cliente conectado: recibo un mensaje {"tipo": ..., "datos": [...]},
+    # lo guardo y le contesto con otro mensaje con el resultado
+    with conn_socket:
+        mensaje = recibir_mensaje(conn_socket)
+        tipo = mensaje.get("tipo") if isinstance(mensaje, dict) else None
+        datos = mensaje.get("datos") if isinstance(mensaje, dict) else None
+        if tipo in TIPOS_MENSAJE and isinstance(datos, list):
+            respuesta = {"ok": True, "tipo": tipo}
+            respuesta.update(TIPOS_MENSAJE[tipo](datos))
+        else:
+            respuesta = {"ok": False, "error": "Mensaje no válido: falta el tipo o los datos"}
+        enviar_mensaje(conn_socket, respuesta)
+        print("Socket:", direccion[0], "envió", tipo, "->", respuesta)
+
+
+def servidor_socket():
+    # Socket TCP del servidor: bind (dirección y puerto), listen y un bucle
+    # de accept() que atiende a los clientes de uno en uno
+    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_socket.bind(("127.0.0.1", PUERTO_SOCKET))
+    server_socket.listen()
+    print("Socket TCP escuchando en el puerto", PUERTO_SOCKET)
+    while True:
+        conn_socket, direccion = server_socket.accept()
+        try:
+            atender(conn_socket, direccion)
+        except (ConnectionError, ValueError) as e:     # mensaje cortado o JSON mal formado
+            print("Socket: error con", direccion[0], "->", e)
+
+
+# ---------- 7. Arranque ----------
 
 if __name__ == "__main__":
     cargar()
     print("Registros cargados:", len(registros), "| previsión:", len(prevision),
           "| histórico de previsiones:", len(historico))
+    # El socket va en un hilo aparte para que Flask y el socket funcionen a la
+    # vez en el mismo programa y compartan los mismos datos
+    threading.Thread(target=servidor_socket, daemon=True).start()
     app.run(port=8080)

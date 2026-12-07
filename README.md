@@ -12,7 +12,9 @@ Cada hora recoge viento y olas de 7 spots (Pinedo, El Saler, El Perelló,
 Cullera, El Puig, Sagunto y Les Marines), los limpia y les pone una nota del 0
 al 10 para wing, kite y windsurf según la fuerza (base, racha y viento
 efectivo, en nudos) y la dirección. Un cliente manda los datos a un servidor
-Flask, que los ofrece por una API REST y una página web.
+Flask por un **socket TCP** (con su propio protocolo: longitud en binario con
+`struct` + JSON en UTF-8), y el servidor los ofrece por una API REST y una
+página web.
 
 | Fuente | Qué da | Cómo se obtiene | Script |
 |---|---|---|---|
@@ -34,8 +36,10 @@ proyecto-viento/
 │   ├── captura_horaria.py         # las cuatro fuentes, cada hora (en local)
 │   ├── captura_una_vez.py         # una sola captura (la usa GitHub Actions)
 │   ├── limpieza.py                # une las fuentes y calcula las notas
-│   ├── servidor.py                # servidor Flask: API REST y página web
-│   ├── cliente.py                 # envía los datos al servidor (POST en JSON)
+│   ├── servidor.py                # servidor: socket TCP (5050), API REST y web (8080)
+│   ├── cliente.py                 # envía los datos al servidor por el socket (o POST)
+│   ├── protocolo.py               # protocolo de los mensajes por el socket
+│   ├── proyecto.py                # ejecuta todo el flujo con un solo comando
 │   ├── graficas.py                # gráficas de viento por spot (GET al servidor)
 │   ├── prueba_aemet.py            # prueba inicial de la API de AEMET (inventario)
 │   └── explorar_aemet.py          # exploración para elegir estaciones de AEMET
@@ -72,14 +76,28 @@ guardada como secreto del repositorio) y sube los CSV con un commit. En local:
 python src/captura_horaria.py           # las cuatro fuentes, cada hora (Ctrl + C para parar)
 ```
 
-**2. Limpieza, servidor y cliente:**
+**2. Todo el flujo con un solo comando** (limpieza → servidor → cliente por
+socket → gráficas, y deja la web encendida hasta Ctrl + C):
+
+```bash
+python src/proyecto.py
+```
+
+O paso a paso:
 
 ```bash
 python src/limpieza.py                  # crea data/datos_limpios.csv con las notas
-python src/servidor.py                  # en otra terminal: http://127.0.0.1:8080
-python src/cliente.py                   # envía datos y previsión al servidor
+python src/servidor.py                  # en otra terminal: socket en 5050 y web en 8080
+python src/cliente.py                   # envía datos y previsión por el socket TCP
+python src/cliente.py http              # (alternativa) los envía con POST a la API REST
 python src/graficas.py                  # gráficas en graficas/ (últimos 3 días)
 ```
+
+**Protocolo del socket** (`src/protocolo.py`): cada mensaje lleva 4 bytes con
+la longitud del cuerpo (`struct.pack("!i", n)`, orden de red) y después el
+cuerpo en JSON codificado en UTF-8. El cliente manda
+`{"tipo": "registros" | "prevision" | "historico", "datos": [...]}` y el
+servidor contesta con otro mensaje con el resultado (`ok`, nuevos, actualizados...).
 
 **3. Consultar.** Página web en http://127.0.0.1:8080 y API REST:
 

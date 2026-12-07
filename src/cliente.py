@@ -1,18 +1,28 @@
 # Cliente del proyecto (modelo cliente/servidor, Entrega 4).
 # Lee los datos limpios (data/datos_limpios.csv) y la previsión
 # (data/prevision_actual.csv y data/prevision_historico.csv) y los envía al
-# servidor con POST en JSON, como en el ejercicio 6 de la práctica L5.
-# Uso (con el servidor arrancado):  python src/cliente.py
+# servidor por un socket TCP, con el protocolo de src/protocolo.py.
+# También puede enviarlos con POST en JSON a la API REST, como en el
+# ejercicio 6 de la práctica L5.
+# Uso (con el servidor arrancado):
+#   python src/cliente.py          envía por el socket TCP (puerto 5050)
+#   python src/cliente.py http     envía con POST a la API REST (puerto 8080)
 
 import csv
 import json
+import socket
+import sys
 
 import requests
+
+from protocolo import enviar_mensaje, recibir_mensaje
 
 
 # ---------- 1. Constantes ----------
 
 SERVIDOR = "http://127.0.0.1:8080"
+HOST_SOCKET = "127.0.0.1"
+PUERTO_SOCKET = 5050
 FICHERO = "data/datos_limpios.csv"
 FICH_PREVISION = "data/prevision_actual.csv"
 FICH_HISTORICO = "data/prevision_historico.csv"
@@ -43,7 +53,27 @@ def leer_registros(fichero=FICHERO):
                 for fila in csv.DictReader(f)]
 
 
-# ---------- 3. Enviar al servidor ----------
+# ---------- 3. Enviar al servidor por el socket TCP ----------
+
+def enviar_socket(registros, tipo):
+    # Una conexión por envío: conectar, mandar el mensaje, esperar la respuesta
+    # y cerrar (el "with" cierra el socket al salir)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client_socket:
+            client_socket.settimeout(30)
+            client_socket.connect((HOST_SOCKET, PUERTO_SOCKET))
+            enviar_mensaje(client_socket, {"tipo": tipo, "datos": registros})
+            respuesta = recibir_mensaje(client_socket)
+    except OSError as e:          # servidor apagado, conexión rechazada, timeout...
+        print("No puedo conectar con el socket del servidor (¿está arrancado?):", e)
+        return None
+    if respuesta.get("ok"):
+        return respuesta
+    print("El servidor respondió con error:", respuesta.get("error"))
+    return None
+
+
+# ---------- 4. Enviar al servidor con POST (API REST) ----------
 
 def enviar(registros, ruta="/registros"):
     cabeceras = {"Content-Type": "application/json"}
@@ -60,19 +90,25 @@ def enviar(registros, ruta="/registros"):
     return None
 
 
-# ---------- 4. Programa principal ----------
+# ---------- 5. Programa principal ----------
 
 if __name__ == "__main__":
-    # Lo medido, la previsión actual y el histórico de previsiones,
-    # cada uno a su ruta del servidor
-    for fichero, ruta in [(FICHERO, "/registros"),
-                          (FICH_PREVISION, "/prevision"),
-                          (FICH_HISTORICO, "/prevision/historico")]:
+    por_http = len(sys.argv) > 1 and sys.argv[1] == "http"
+    # Lo medido, la previsión actual y el histórico de previsiones: cada uno
+    # con su tipo de mensaje (socket) o su ruta del servidor (POST)
+    for fichero, tipo, ruta in [(FICHERO, "registros", "/registros"),
+                                (FICH_PREVISION, "prevision", "/prevision"),
+                                (FICH_HISTORICO, "historico", "/prevision/historico")]:
         try:
             registros = leer_registros(fichero)
         except FileNotFoundError:
             print("No existe", fichero, "(lo salto)")
             continue
-        resultado = enviar(registros, ruta)
+        if por_http:
+            resultado = enviar(registros, ruta)
+            canal = "POST " + ruta
+        else:
+            resultado = enviar_socket(registros, tipo)
+            canal = "socket " + tipo
         if resultado:
-            print(ruta, "->", len(registros), "enviados | respuesta:", resultado)
+            print(canal, "->", len(registros), "enviados | respuesta:", resultado)
